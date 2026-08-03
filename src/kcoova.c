@@ -48,18 +48,27 @@ kmod(char cmd, struct in_addr *addr) {
 
 int
 kmod_coova_update(struct app_conn_t *appconn) {
-  return kmod(appconn->s_state.authenticated ? '+' : '-',
-     &appconn->hisip);
+  int result = kmod(appconn->s_state.authenticated ? '+' : '-',
+                    &appconn->hisip);
+  if (dhcp)
+    dhcp_set_auth_filter(dhcp, NULL, result);
+  return result;
 }
 
 int
 kmod_coova_release(struct dhcp_conn_t *conn) {
-  return kmod('*', &conn->hisip);
+  int result = kmod('*', &conn->hisip);
+  if (dhcp)
+    dhcp_set_auth_filter(dhcp, conn, result);
+  return result;
 }
 
 int
 kmod_coova_clear(void) {
-  return kmod('/', 0);
+  int result = kmod('/', 0);
+  if (dhcp)
+    dhcp_set_auth_filter(dhcp, NULL, result);
+  return result;
 }
 
 int
@@ -165,4 +174,3 @@ kmod_coova_sync(void) {
 
   return 0;
 }
-

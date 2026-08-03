@@ -20,6 +20,9 @@
 
 #include "system.h"
 #include "chilli.h"
+#if defined(__linux__) && defined(HAVE_NETFILTER_COOVA)
+#include <linux/filter.h>
+#endif
 #ifdef ENABLE_MODULES
 #include "chilli_module.h"
 #endif
@@ -1015,6 +1018,89 @@ int nfqueue_cb_out(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
   }
 
   return nfq_set_verdict(qh, id, result, 0, NULL);
+}
+#endif
+
+#if defined(__linux__) && defined(HAVE_NETFILTER_COOVA)
+/* Keep kernel-forwarded authenticated IPv4 traffic out of userland. */
+int dhcp_set_auth_filter(struct dhcp_t *this,
+                         const struct dhcp_conn_t *exclude, int enabled) {
+  struct dhcp_conn_t *conn;
+  struct sock_filter *filter;
+  struct sock_fprog prog;
+  size_t clients = 0, pc = 0, i;
+  int option = 0, result = 0;
+
+  for (conn = this->firstusedconn; enabled && conn; conn = conn->next) {
+    struct app_conn_t *appconn = conn->peer;
+    if (conn != exclude && conn->hisip.s_addr && appconn &&
+        appconn->s_state.authenticated)
+      clients++;
+  }
+  /* Linux limits classic socket filters to 4096 instructions. */
+  if (clients > 1000) {
+    syslog(LOG_WARNING,
+           "Too many authenticated clients for socket BPF; disabling filter");
+    enabled = 0;
+  }
+  if (!enabled) {
+    for (i = 0; i < MAX_RAWIF && this->rawif[i].fd > 0; i++)
+      if (setsockopt(this->rawif[i].fd, SOL_SOCKET, SO_DETACH_FILTER,
+                     &option, sizeof(option)) && errno != ENOENT)
+        result = -1;
+    return result;
+  }
+
+  filter = calloc(4 * clients + 25, sizeof(*filter));
+  if (!filter)
+    return -1;
+#define ADD(insn) filter[pc++] = (struct sock_filter)insn
+#define ADD_IPS(offset) do {                                                   \
+    ADD(BPF_STMT(BPF_LD | BPF_B | BPF_ABS, (offset) + 9));                    \
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP, 0, 4));              \
+    ADD(BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, (offset)));                       \
+    ADD(BPF_STMT(BPF_LD | BPF_H | BPF_IND, (offset) + 2));                    \
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, DHCP_BOOTPS, 0, 1));              \
+    ADD(BPF_STMT(BPF_RET | BPF_K, (uint32_t)-1));                             \
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offset) + 12));                   \
+    for (conn = this->firstusedconn; conn; conn = conn->next) {               \
+      struct app_conn_t *appconn = conn->peer;                                \
+      if (conn != exclude && conn->hisip.s_addr && appconn &&                 \
+          appconn->s_state.authenticated) {                                   \
+        ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,                              \
+                     ntohl(conn->hisip.s_addr), 0, 1));                        \
+        ADD(BPF_STMT(BPF_RET | BPF_K, 0));                                    \
+      }                                                                        \
+    }                                                                          \
+    ADD(BPF_STMT(BPF_RET | BPF_K, (uint32_t)-1));                             \
+  } while (0)
+
+  ADD(BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12));
+  ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IP, 1, 0));
+  ADD(BPF_STMT(BPF_JMP | BPF_JA, 8 + 2 * clients));
+  ADD_IPS(14);
+  ADD(BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12));
+  ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_8021Q, 1, 0));
+  ADD(BPF_STMT(BPF_RET | BPF_K, (uint32_t)-1));
+  ADD(BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 16));
+  ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IP, 1, 0));
+  ADD(BPF_STMT(BPF_RET | BPF_K, (uint32_t)-1));
+  ADD_IPS(18);
+#undef ADD_IPS
+#undef ADD
+
+  prog.len = pc;
+  prog.filter = filter;
+  for (i = 0; i < MAX_RAWIF && this->rawif[i].fd > 0; i++) {
+    if (setsockopt(this->rawif[i].fd, SOL_SOCKET, SO_ATTACH_FILTER,
+                   &prog, sizeof(prog))) {
+      syslog(LOG_ERR, "%s: could not attach authenticated-client socket BPF",
+             strerror(errno));
+      result = -1;
+    }
+  }
+  free(filter);
+  return result;
 }
 #endif
 

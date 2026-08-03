@@ -375,6 +375,11 @@ struct app_conn_t * dhcp_get_appconn_ip
 struct app_conn_t * dhcp_get_appconn_pkt
 (struct dhcp_conn_t *conn, struct pkt_iphdr_t *iph, char is_dst);
 
+#if defined(__linux__) && defined(HAVE_NETFILTER_COOVA)
+int dhcp_set_auth_filter(struct dhcp_t *this,
+                         const struct dhcp_conn_t *exclude, int enabled);
+#endif
+
 int dhcp_garden_check(struct dhcp_t *this,
 		      struct dhcp_conn_t *conn,
 		      struct app_conn_t *appconn,
