@@ -30,6 +30,7 @@
 #include <linux/bitops.h>
 #include <linux/skbuff.h>
 #include <linux/inet.h>
+#include <linux/etherdevice.h>
 #include <linux/version.h>
 #include <net/net_namespace.h>
 
@@ -191,7 +192,9 @@ coova_entry_init(struct coova_table *t, const union nf_inet_addr *addr,
 
 static void coova_entry_update(struct coova_table *t, struct coova_entry *e)
 {
-	list_move_tail(&e->lru_list, &t->lru_list);
+	/* Avoid four list-pointer writes on every packet of the hottest flow. */
+	if (e->lru_list.next != &t->lru_list)
+		list_move_tail(&e->lru_list, &t->lru_list);
 }
 
 static struct coova_table *coova_table_lookup(const char *name)
@@ -265,7 +268,7 @@ coova_mt(const struct sk_buff *skb, struct xt_action_param *par)
 			goto out;
 	}
 
-	if (hwaddr)
+	if (hwaddr && !ether_addr_equal(e->hwaddr, hwaddr))
 		memcpy(e->hwaddr, hwaddr, ETH_ALEN);
 
 	if (e->state) {
